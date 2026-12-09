@@ -5,6 +5,7 @@ import copy
 import json
 import math
 import re
+import sys
 import traceback
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -39,12 +40,59 @@ from Qt.QtWidgets import (
 )
 
 
+def _ensure_cryomodel_importable() -> bool:
+    """Make top-level ``import cryomodel`` work inside the ChimeraX wheel.
+
+    ``devel install`` / the wheel ship the library as
+    ``chimerax/cryomodel/cryomodel/…`` (from synced ``src/cryomodel/``), which is
+    not on ``sys.path`` as the top-level package name ``cryomodel``. Align and
+    other helpers import ``cryomodel.nucleotide.ry_match``; without this bootstrap
+    ChimeraX reports ``No module named 'cryomodel'``.
+    """
+    try:
+        import cryomodel  # noqa: F401, PLC0415
+
+        return True
+    except ImportError:
+        pass
+
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here / "cryomodel",  # wheel: chimerax/cryomodel/cryomodel/
+        here.parent / "cryomodel",  # unusual layouts
+        Path(__file__).resolve().parents[3] / "cryomodel",  # repo checkout fallback
+    ]
+    for vendored in candidates:
+        if not (vendored / "__init__.py").is_file():
+            continue
+        if not (vendored / "nucleotide" / "ry_match.py").is_file() and not (
+            vendored / "nucleotide"
+        ).is_dir():
+            # Still accept package root even if ry_match was not synced yet.
+            pass
+        parent = str(vendored.parent)
+        if parent not in sys.path:
+            sys.path.insert(0, parent)
+        try:
+            import cryomodel  # noqa: F401, PLC0415
+
+            return True
+        except ImportError:
+            continue
+    return False
+
+
+# Best-effort at import time so template helpers and Align share one path fix.
+_ensure_cryomodel_importable()
+
+
 def _basehunter_template_pack_dir() -> Path:
     """Bundled DNA/BaseHunter templates next to this module (ChimeraX wheel), or editable ``cryomodel``."""
     here = Path(__file__).resolve().parent
     bundled = here / "data" / "basehunter" / "NEW-DNA-TEMPLATES"
     if bundled.is_dir():
         return bundled
+    _ensure_cryomodel_importable()
     try:
         import cryomodel  # noqa: PLC0415
 
@@ -4576,10 +4624,14 @@ class BaseHunterInteractiveTool(ToolInstance):
             [p for p in self._pairs if p.marker_a is not None and p.marker_b is not None]
         )
         hit = self._align_selected_hit
+        _ensure_cryomodel_importable()
         try:
             from cryomodel.nucleotide.ry_match import letters_from_hit
         except ImportError:
-            return "cryomodel.nucleotide.ry_match is not importable in this ChimeraX session."
+            return (
+                "cryomodel.nucleotide.ry_match is not importable in this ChimeraX session. "
+                "Re-run scripts/sync_cryomodel_into_bundle.sh then devel install the cryomodel bundle."
+            )
         a_str, b_str = letters_from_hit(hit, site_exclude=sorted(self._align_site_exclude))
         if len(a_str) != len(full):
             return (
@@ -6080,6 +6132,17 @@ class BaseHunterInteractiveTool(ToolInstance):
         self.status.setText(f"Loaded DNA from {path}")
 
     def _align_run_match(self):
+        if not _ensure_cryomodel_importable():
+            msg = (
+                "Cannot import cryomodel (Align needs ry_match). "
+                "Sync src/cryomodel into the bundle and reinstall: "
+                "bash chimerax-bundles/cryomodel/scripts/sync_cryomodel_into_bundle.sh "
+                "then devel install that bundle."
+            )
+            self.status.setText(msg)
+            self.align_summary.setText(msg)
+            self.session.logger.error(f"[BaseHunter] {msg}")
+            return
         try:
             from cryomodel.nucleotide.ry_match import (
                 ORIENTATION_LABELS,
@@ -6180,6 +6243,7 @@ class BaseHunterInteractiveTool(ToolInstance):
         self._align_refresh_sites_table(init_mismatch_exclude=True)
 
     def _align_refresh_sites_table(self, init_mismatch_exclude: bool = False):
+        _ensure_cryomodel_importable()
         try:
             from cryomodel.nucleotide.ry_match import site_comparison
         except ImportError as e:
