@@ -15,8 +15,10 @@ import numpy as np
 
 from chimerax.core.tools import ToolInstance
 from chimerax.ui import MainToolWindow
-from Qt.QtCore import QTimer
+from Qt.QtCore import Qt, QTimer
 from Qt.QtWidgets import (
+    QAbstractItemView,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -24,8 +26,11 @@ from Qt.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -62,6 +67,12 @@ class Pair:
     marker_atom_b: Optional[object] = None
     # 180° rotation about the A–B marker axis through the midpoint (swap backbone groove side).
     build_flip: bool = False
+    # Keep markers but force A:N B:N (ambiguous / do not assign).
+    ignored: bool = False
+    # Optional Align-driven letters (marker A, marker B); not persisted unless session saves them.
+    user_letters: Optional[Tuple[str, str]] = None
+    # Per-pair map contour override; None → use global Volume Viewer / manual Value.
+    threshold: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +160,11 @@ class BaseHunterInteractiveTool(ToolInstance):
         self._template_bp_dimer_cache_path: Optional[Path] = None
         self._scene_coord_note_logged = False
         self._in_build = False
+        self._align_hits: List[Any] = []
+        self._align_selected_hit = None
+        self._align_site_exclude: set = set()
+        self._align_query_ry: str = ""
+        self._align_ref_dna: str = ""
         self._build_ui()
         self._refresh_models()
         self._model_refresh_timer = QTimer(self.tool_window.ui_area)
@@ -160,8 +176,12 @@ class BaseHunterInteractiveTool(ToolInstance):
     def _build_ui(self):
         layout = QVBoxLayout()
         tabs = QTabWidget()
-        basic_page = QGroupBox()
-        basic_layout = QVBoxLayout()
+        predict_page = QGroupBox()
+        predict_layout = QVBoxLayout()
+        align_page = QGroupBox()
+        align_layout = QVBoxLayout()
+        build_page = QGroupBox()
+        build_layout = QVBoxLayout()
         advanced_page = QGroupBox()
         advanced_layout = QVBoxLayout()
 
@@ -182,6 +202,7 @@ class BaseHunterInteractiveTool(ToolInstance):
         self.threshold_edit = QLineEdit("0.30")
         self.threshold_edit.setEnabled(False)
         self.inherit_threshold.toggled.connect(self._on_inherit_threshold_toggled)
+        self.threshold_edit.textChanged.connect(self._on_global_threshold_text_changed)
         thr_row.addWidget(self.inherit_threshold)
         thr_row.addWidget(QLabel("Value"))
         thr_row.addWidget(self.threshold_edit)
@@ -201,7 +222,6 @@ class BaseHunterInteractiveTool(ToolInstance):
 
         tmpl_group = QGroupBox("Templates")
         tmpl_layout = QVBoxLayout()
-
         path_row = QHBoxLayout()
         self.template_dir = QLineEdit(str(_basehunter_template_pack_dir()))
         path_row.addWidget(self.template_dir)
@@ -241,18 +261,32 @@ class BaseHunterInteractiveTool(ToolInstance):
         )
         swap_assign.clicked.connect(self._swap_selected_assignment)
         b_row.addWidget(swap_assign)
+        ignore_btn = QPushButton("Ignore → N")
+        ignore_btn.setToolTip(
+            "Mark selected pair as ambiguous: keep markers, force A:N B:N in the R/Y profile. "
+            "Toggle again to clear. Recompute/refine will not overwrite Ignore."
+        )
+        ignore_btn.clicked.connect(self._toggle_ignore_selected)
+        b_row.addWidget(ignore_btn)
         marker_layout.addLayout(b_row)
-        self.pair_table = QTableWidget(0, 6)
+        self.pair_table = QTableWidget(0, 7)
         self.pair_table.setHorizontalHeaderLabels(
-            ["Pair ID", "Marker A", "Marker B", "Assign", "Status", "Refine"]
+            ["Pair ID", "Marker A", "Marker B", "Assign", "Status", "Thr", "Refine"]
+        )
+        self.pair_table.setToolTip(
+            "Assign = display R/Y (same source as Align import). "
+            "Thr = map contour for that pair (blank clears override → global). "
+            "Refine markers: = agreement; more * = stronger phase-1/phase-2 disagreement "
+            "(*** applies phase-2). Cell shows marker·phase-2 confidence."
         )
         self.pair_table.itemSelectionChanged.connect(self._table_selected)
+        self.pair_table.itemChanged.connect(self._pair_table_item_changed)
         marker_layout.addWidget(self.pair_table)
         marker_group.setLayout(marker_layout)
-        basic_layout.addWidget(data_group)
-        basic_layout.addWidget(marker_group)
+        predict_layout.addWidget(data_group)
+        predict_layout.addWidget(marker_group)
 
-        compute_group = QGroupBox("Compute / build / refine")
+        compute_group = QGroupBox("Compute / refine")
         compute_layout = QVBoxLayout()
         c_row = QHBoxLayout()
         run_sel = QPushButton("Compute selected")
@@ -262,14 +296,6 @@ class BaseHunterInteractiveTool(ToolInstance):
         run_all.clicked.connect(self._compute_all)
         c_row.addWidget(run_all)
         compute_layout.addLayout(c_row)
-        build_row = QHBoxLayout()
-        b1 = QPushButton("Build selected")
-        b1.clicked.connect(self._build_selected)
-        build_row.addWidget(b1)
-        b2 = QPushButton("Build all")
-        b2.clicked.connect(self._build_all)
-        build_row.addWidget(b2)
-        compute_layout.addLayout(build_row)
         r_row = QHBoxLayout()
         ref_sel = QPushButton("Refine assignments (selected)")
         ref_sel.setToolTip(
@@ -281,7 +307,8 @@ class BaseHunterInteractiveTool(ToolInstance):
         ref_all = QPushButton("Refine assignments (all)")
         ref_all.setToolTip(
             "Second-round NSP-only assignment refinement for all computed pairs. "
-            "Flags accepted/suspect/ambiguous from hypothesis score deltas."
+            "Refine column: = agreement; more * = stronger phase-1/phase-2 disagreement "
+            "(*** applies the phase-2 override)."
         )
         ref_all.clicked.connect(self._refine_assignments_all)
         r_row.addWidget(ref_all)
@@ -303,7 +330,7 @@ class BaseHunterInteractiveTool(ToolInstance):
         self.compute_msg = QLabel("Idle.")
         compute_layout.addWidget(self.compute_msg)
         compute_group.setLayout(compute_layout)
-        basic_layout.addWidget(compute_group)
+        predict_layout.addWidget(compute_group)
 
         results_group = QGroupBox("Results (all pairs)")
         results_layout = QVBoxLayout()
@@ -324,9 +351,100 @@ class BaseHunterInteractiveTool(ToolInstance):
         export_row.addStretch(1)
         results_layout.addLayout(export_row)
         results_group.setLayout(results_layout)
-        basic_layout.addWidget(results_group)
+        predict_layout.addWidget(results_group)
 
-        ses_group = QGroupBox("Session / export")
+        # ---- Align tab ----
+        align_prof = QGroupBox("R/Y profile")
+        align_prof_l = QVBoxLayout()
+        ap_row = QHBoxLayout()
+        import_ry = QPushButton("Import from Predict")
+        import_ry.setToolTip(
+            "Build R/Y from Predict display classes (same as table Assign), "
+            "duplex-ordered. Ignore → N. Choose Strand A or B."
+        )
+        import_ry.clicked.connect(self._align_import_from_predict)
+        ap_row.addWidget(import_ry)
+        ap_row.addWidget(QLabel("Strand"))
+        self.align_strand = QComboBox()
+        self.align_strand.addItems(["A", "B"])
+        ap_row.addWidget(self.align_strand)
+        ap_row.addStretch(1)
+        align_prof_l.addLayout(ap_row)
+        self.align_ry_edit = QTextEdit()
+        self.align_ry_edit.setPlaceholderText("R/Y/N profile (U→R). Import from Predict or paste manually.")
+        self.align_ry_edit.setMaximumHeight(70)
+        align_prof_l.addWidget(self.align_ry_edit)
+        align_prof.setLayout(align_prof_l)
+        align_layout.addWidget(align_prof)
+
+        align_dna = QGroupBox("DNA reference")
+        align_dna_l = QVBoxLayout()
+        dna_btn_row = QHBoxLayout()
+        load_dna = QPushButton("Load DNA file…")
+        load_dna.clicked.connect(self._align_load_dna_file)
+        dna_btn_row.addWidget(load_dna)
+        dna_btn_row.addStretch(1)
+        align_dna_l.addLayout(dna_btn_row)
+        self.align_dna_edit = QTextEdit()
+        self.align_dna_edit.setPlaceholderText("Paste ACGT DNA sequence (one strand).")
+        self.align_dna_edit.setMaximumHeight(90)
+        align_dna_l.addWidget(self.align_dna_edit)
+        align_dna.setLayout(align_dna_l)
+        align_layout.addWidget(align_dna)
+
+        align_run = QHBoxLayout()
+        run_match = QPushButton("Run match")
+        run_match.clicked.connect(self._align_run_match)
+        align_run.addWidget(run_match)
+        self.align_summary = QLabel("No match yet.")
+        align_run.addWidget(self.align_summary, stretch=1)
+        align_layout.addLayout(align_run)
+
+        hits_group = QGroupBox("Ranked alignments (select one)")
+        hits_l = QVBoxLayout()
+        self.align_hits_list = QListWidget()
+        self.align_hits_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.align_hits_list.currentRowChanged.connect(self._align_hit_selected)
+        hits_l.addWidget(self.align_hits_list)
+        hits_group.setLayout(hits_l)
+        align_layout.addWidget(hits_group)
+
+        sites_group = QGroupBox("Sites (uncheck to exclude / force N for Build)")
+        sites_l = QVBoxLayout()
+        self.align_sites_table = QTableWidget(0, 5)
+        self.align_sites_table.setHorizontalHeaderLabels(["#", "Query", "DNA R/Y", "Base", "Keep"])
+        sites_l.addWidget(self.align_sites_table)
+        sites_group.setLayout(sites_l)
+        align_layout.addWidget(sites_group)
+
+        # ---- Build tab ----
+        mode_group = QGroupBox("Build mode")
+        mode_l = QVBoxLayout()
+        self.build_mode_predict = QRadioButton("From Predict (current R/Y / WC calls; Ignore → skip letters)")
+        self.build_mode_align = QRadioButton("From selected Align hit (ATGC; excluded sites → N)")
+        self.build_mode_predict.setChecked(True)
+        self._build_mode_group = QButtonGroup(self.tool_window.ui_area)
+        self._build_mode_group.addButton(self.build_mode_predict)
+        self._build_mode_group.addButton(self.build_mode_align)
+        mode_l.addWidget(self.build_mode_predict)
+        mode_l.addWidget(self.build_mode_align)
+        mode_group.setLayout(mode_l)
+        build_layout.addWidget(mode_group)
+
+        build_btns = QHBoxLayout()
+        b1 = QPushButton("Build selected")
+        b1.clicked.connect(self._build_selected)
+        build_btns.addWidget(b1)
+        b2 = QPushButton("Build all")
+        b2.clicked.connect(self._build_all)
+        build_btns.addWidget(b2)
+        build_btns.addStretch(1)
+        build_layout.addLayout(build_btns)
+        self.build_msg = QLabel("Choose a mode, then Build selected/all.")
+        build_layout.addWidget(self.build_msg)
+        build_layout.addStretch(1)
+
+        ses_group = QGroupBox("Session")
         ses_row = QHBoxLayout()
         save = QPushButton("Save session")
         save.clicked.connect(self._save_session)
@@ -336,12 +454,17 @@ class BaseHunterInteractiveTool(ToolInstance):
         ses_row.addWidget(load)
         ses_group.setLayout(ses_row)
         advanced_layout.addWidget(ses_group)
+        advanced_layout.addStretch(1)
 
         self.status = QLabel("Ready.")
         layout.addWidget(self.status)
-        basic_page.setLayout(basic_layout)
+        predict_page.setLayout(predict_layout)
+        align_page.setLayout(align_layout)
+        build_page.setLayout(build_layout)
         advanced_page.setLayout(advanced_layout)
-        tabs.addTab(basic_page, "Main")
+        tabs.addTab(predict_page, "Predict")
+        tabs.addTab(align_page, "Align")
+        tabs.addTab(build_page, "Build")
         tabs.addTab(advanced_page, "Advanced")
         layout.addWidget(tabs)
         layout.addStretch(1)
@@ -620,6 +743,18 @@ class BaseHunterInteractiveTool(ToolInstance):
     def _complement_class(cls_name: str) -> str:
         return "pyrimidine" if cls_name == "purine" else "purine"
 
+    @staticmethod
+    def _refine_tier_display(tier: str) -> Tuple[str, str]:
+        """Map internal refine_tier to UI marker and short tooltip label."""
+        t = str(tier or "").strip().lower()
+        mapping = {
+            "agreed": ("=", "Agreement (phase-1 and phase-2 match)"),
+            "cautious": ("*", "Mild disagreement; keep phase-1"),
+            "suspicious": ("**", "Moderate disagreement; keep phase-1"),
+            "suspect": ("***", "Strong disagreement; phase-2 override applied"),
+        }
+        return mapping.get(t, ("?", f"Unknown refine tier ({tier or '—'})"))
+
     def _display_decision(self, p: Pair, result_override: Optional[Dict[str, float]] = None) -> Optional[Dict[str, object]]:
         """Resolve per-side class/probability for display and coloring with WC-aware tie handling."""
         r = result_override if result_override is not None else (p.result if p is not None else None)
@@ -690,6 +825,19 @@ class BaseHunterInteractiveTool(ToolInstance):
         return ca, cb
 
     def _apply_marker_colors(self, p: Pair):
+        if bool(getattr(p, "ignored", False)):
+            # Distinct grey for ignored / N markers.
+            try:
+                from chimerax.core.colors import Color
+
+                grey = Color((180, 180, 185, 255))
+                if p.marker_atom_a is not None:
+                    p.marker_atom_a.color = grey
+                if p.marker_atom_b is not None:
+                    p.marker_atom_b.color = grey
+            except Exception:
+                pass
+            return
         decision = self._display_decision(p)
         if decision is None:
             return
@@ -726,6 +874,42 @@ class BaseHunterInteractiveTool(ToolInstance):
         self._selected_pair_id = pid
         self._update_results()
 
+    def _pair_table_item_changed(self, item: QTableWidgetItem) -> None:
+        """Persist editable Thr column; blank clears per-pair override."""
+        if item is None or item.column() != 5:
+            return
+        row = item.row()
+        if row < 0 or row >= len(self._pairs):
+            return
+        p = self._pairs[row]
+        text = item.text().strip()
+        if not text:
+            p.threshold = None
+            thr, src = self._pair_threshold(p)
+            self.pair_table.blockSignals(True)
+            item.setText(self._format_threshold_cell(thr))
+            item.setToolTip(f"Using global threshold ({src})")
+            self.pair_table.blockSignals(False)
+            self.status.setText(f"{p.pair_id}: Thr cleared → global {thr:.6g} ({src}).")
+            return
+        try:
+            p.threshold = float(text)
+        except ValueError:
+            thr, src = self._pair_threshold(p)
+            self.pair_table.blockSignals(True)
+            item.setText(self._format_threshold_cell(thr))
+            self.pair_table.blockSignals(False)
+            self.status.setText(f"{p.pair_id}: invalid Thr; restored {thr:.6g}.")
+            return
+        item.setToolTip(f"Pair override {p.threshold:.6g}")
+        self.status.setText(f"{p.pair_id}: Thr override {p.threshold:.6g}.")
+
+    @staticmethod
+    def _ro_item(text: str) -> QTableWidgetItem:
+        it = QTableWidgetItem(text)
+        it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+        return it
+
     def _sync_table(self):
         """Refresh the pair table and restore the row for ``_selected_pair_id`` (Qt clears selection on repopulate)."""
         sel = self._selected_pair_id
@@ -738,33 +922,55 @@ class BaseHunterInteractiveTool(ToolInstance):
             return
         self.pair_table.setRowCount(len(self._pairs))
         for i, p in enumerate(self._pairs):
-            self.pair_table.setItem(i, 0, QTableWidgetItem(p.pair_id))
+            self.pair_table.setItem(i, 0, self._ro_item(p.pair_id))
             self.pair_table.setItem(
                 i,
                 1,
-                QTableWidgetItem(self._marker_atom_label(p.marker_atom_a) if p.marker_a else "missing"),
+                self._ro_item(self._marker_atom_label(p.marker_atom_a) if p.marker_a else "missing"),
             )
             self.pair_table.setItem(
                 i,
                 2,
-                QTableWidgetItem(self._marker_atom_label(p.marker_atom_b) if p.marker_b else "missing"),
+                self._ro_item(self._marker_atom_label(p.marker_atom_b) if p.marker_b else "missing"),
             )
-            assign = "?"
-            d = self._display_decision(p)
-            if d is not None:
-                a_cls = str(d.get("class_a", "")).lower()
-                b_cls = str(d.get("class_b", "")).lower()
-                a_tag = "R" if a_cls == "purine" else ("Y" if a_cls == "pyrimidine" else "?")
-                b_tag = "R" if b_cls == "purine" else ("Y" if b_cls == "pyrimidine" else "?")
-                assign = f"A:{a_tag} B:{b_tag}"
-            self.pair_table.setItem(i, 3, QTableWidgetItem(assign))
-            self.pair_table.setItem(i, 4, QTableWidgetItem(p.status))
+            if bool(getattr(p, "ignored", False)):
+                assign = "A:N B:N"
+            else:
+                assign = "?"
+                d = self._display_decision(p)
+                if d is not None:
+                    a_cls = str(d.get("class_a", "")).lower()
+                    b_cls = str(d.get("class_b", "")).lower()
+                    a_tag = "R" if a_cls == "purine" else ("Y" if a_cls == "pyrimidine" else "?")
+                    b_tag = "R" if b_cls == "purine" else ("Y" if b_cls == "pyrimidine" else "?")
+                    assign = f"A:{a_tag} B:{b_tag}"
+            self.pair_table.setItem(i, 3, self._ro_item(assign))
+            status = str(p.status or "")
+            # Keep Status plain: strip legacy computed/{tier} suffixes; ignored is explicit.
+            if status.startswith("computed/"):
+                status = "computed"
+            if bool(getattr(p, "ignored", False)):
+                status = "ignored"
+            self.pair_table.setItem(i, 4, self._ro_item(status))
+            thr_eff, thr_src = self._pair_threshold(p)
+            thr_item = QTableWidgetItem(self._format_threshold_cell(thr_eff))
+            if getattr(p, "threshold", None) is None:
+                thr_item.setToolTip(f"Global threshold ({thr_src}); edit to override, clear to inherit.")
+            else:
+                thr_item.setToolTip(f"Pair override; clear cell to use global ({thr_src}).")
+            self.pair_table.setItem(i, 5, thr_item)
             ref_cell = ""
+            ref_tip = ""
             if p.result and bool(p.result.get("refine_enabled")):
-                tier = str(p.result.get("refine_tier", "")).strip() or "—"
+                tier = str(p.result.get("refine_tier", "")).strip()
+                marker, tip = self._refine_tier_display(tier)
                 cp2 = float(p.result.get("refine_confidence_phase2", 0.0))
-                ref_cell = f"{tier}·{cp2:.2f}"
-            self.pair_table.setItem(i, 5, QTableWidgetItem(ref_cell))
+                ref_cell = f"{marker}·{cp2:.2f}"
+                ref_tip = f"{tip} · phase-2 conf={cp2:.2f}"
+            ref_item = self._ro_item(ref_cell)
+            if ref_tip:
+                ref_item.setToolTip(ref_tip)
+            self.pair_table.setItem(i, 6, ref_item)
         row = 0
         if sel:
             for i, p in enumerate(self._pairs):
@@ -797,6 +1003,15 @@ class BaseHunterInteractiveTool(ToolInstance):
     def _on_inherit_threshold_toggled(self, _state: int) -> None:
         """Manual value when unchecked; live Volume level when checked (see :meth:`_threshold_value`)."""
         self.threshold_edit.setEnabled(not self.inherit_threshold.isChecked())
+        if hasattr(self, "pair_table"):
+            self._sync_table()
+
+    def _on_global_threshold_text_changed(self, _text: str) -> None:
+        """Refresh Thr column defaults when the global manual Value changes."""
+        if self.inherit_threshold.isChecked():
+            return
+        if hasattr(self, "pair_table") and not self.pair_table.signalsBlocked():
+            self._sync_table()
 
     def _volume_display_threshold(self, map_model) -> Optional[float]:
         """Isosurface level from the map's Volume Viewer state (ChimeraX :class:`~chimerax.map.Volume`)."""
@@ -853,6 +1068,8 @@ class BaseHunterInteractiveTool(ToolInstance):
         if v is not None:
             self.threshold_edit.setText(f"{v:.6g}".rstrip("0").rstrip("."))
             self.status.setText(f"Threshold value set from map: {v:g}")
+            if hasattr(self, "pair_table"):
+                self._sync_table()
         else:
             self.status.setText(
                 "Could not read threshold from the selected map (use a Volume model; set level in Volume Viewer)."
@@ -872,6 +1089,21 @@ class BaseHunterInteractiveTool(ToolInstance):
             return float(self.threshold_edit.text().strip()), "manual Value"
         except Exception:
             return 0.30, "fallback default"
+
+    def _pair_threshold(self, p: Pair) -> Tuple[float, str]:
+        """Effective contour for one pair: pair override, else global Value / Volume Viewer."""
+        ov = getattr(p, "threshold", None)
+        if ov is not None:
+            try:
+                return float(ov), f"pair {p.pair_id}"
+            except (TypeError, ValueError):
+                pass
+        return self._threshold_value_with_source()
+
+    @staticmethod
+    def _format_threshold_cell(value: float) -> str:
+        s = f"{float(value):.6g}".rstrip("0").rstrip(".")
+        return s if s else "0"
 
     @staticmethod
     def _sigmoid(x: float) -> float:
@@ -1057,6 +1289,11 @@ class BaseHunterInteractiveTool(ToolInstance):
     def _letters_at_markers(self, p: Pair, call: str) -> Tuple[str, str]:
         """(letter_at_marker_a, letter_at_marker_b). Manual: UI bases. Auto: WC letters from ``call``, mapped using
         **raw** per-marker purine scores when they are WC-consistent; otherwise WC-smoothed display classes."""
+        if bool(getattr(p, "ignored", False)):
+            return "N", "N"
+        ul = getattr(p, "user_letters", None)
+        if ul is not None and len(ul) == 2 and ul[0] and ul[1]:
+            return str(ul[0]).upper(), str(ul[1]).upper()
         parts = [x.strip().upper() for x in call.split("-")]
         if len(parts) != 2 or not parts[0] or not parts[1]:
             return "A", "T"
@@ -3878,7 +4115,7 @@ class BaseHunterInteractiveTool(ToolInstance):
         if not templates.get("purine") or not templates.get("pyrimidine"):
             raise RuntimeError("Missing purine/pyrimidine base templates (.pdb) in template directory.")
 
-        thr = self._threshold_value()
+        thr, thr_src = self._pair_threshold(p)
         a = np.array(p.marker_a, dtype=np.float64)
         b = np.array(p.marker_b, dtype=np.float64)
         # Same line direction a→b for both markers so rotation grids are not mirrored about −n.
@@ -3926,7 +4163,8 @@ class BaseHunterInteractiveTool(ToolInstance):
         da = str(d_show["class_a"]) if d_show else "?"
         db = str(d_show["class_b"]) if d_show else "?"
         self.session.logger.info(
-            f"[BaseHunter] Compute {p.pair_id}: markers {self._marker_atom_label(p.marker_atom_a)} | "
+            f"[BaseHunter] Compute {p.pair_id}: thr={thr:.6g} ({thr_src}) | "
+            f"markers {self._marker_atom_label(p.marker_atom_a)} | "
             f"{self._marker_atom_label(p.marker_atom_b)} | "
             f"scores A pur/pyr={sA_pur:.3f}/{sA_pyr:.3f} B pur/pyr={sB_pur:.3f}/{sB_pyr:.3f} | "
             f"Psoft A pur/pyr={pA:.3f}/{pA_pyr:.3f} B pur/pyr={pB_pur:.3f}/{pB_pyr:.3f} | "
@@ -3946,7 +4184,7 @@ class BaseHunterInteractiveTool(ToolInstance):
         if not self._quality_uses_post_build_refine():
             return True
         map_model = self._current_map_model()
-        thr = self._threshold_value()
+        thr, _thr_src = self._pair_threshold(p)
         thorough = self._quality_is_thorough()
         timer_was = self._model_refresh_timer.isActive() if hasattr(self, "_model_refresh_timer") else False
         if timer_was:
@@ -3992,8 +4230,8 @@ class BaseHunterInteractiveTool(ToolInstance):
             return
         self._strand_align_pair_vs_table_previous(p)
         self._sync_table()
-        thr_now, thr_src = self._threshold_value_with_source()
-        self.status.setText(f"Compute using threshold {thr_now:.6g} ({thr_src}).")
+        thr_now, thr_src = self._pair_threshold(p)
+        self.status.setText(f"Compute {p.pair_id} using threshold {thr_now:.6g} ({thr_src}).")
         self._maybe_log_scene_and_map_frame(self._current_map_model())
         self._log_intra_pair_marker_geometry(p)
         self.progress.setValue(25)
@@ -4024,8 +4262,8 @@ class BaseHunterInteractiveTool(ToolInstance):
             return
         if self._canonicalize_marker_strands_sequential(ready):
             self._sync_table()
-        thr_now, thr_src = self._threshold_value_with_source()
-        self.status.setText(f"Compute-all using threshold {thr_now:.6g} ({thr_src}).")
+        g_thr, g_src = self._threshold_value_with_source()
+        self.status.setText(f"Compute-all; global default thr={g_thr:.6g} ({g_src}); per-pair Thr overrides apply.")
         self._maybe_log_scene_and_map_frame(self._current_map_model())
         total = len(ready)
         for i, p in enumerate(ready, start=1):
@@ -4144,7 +4382,6 @@ class BaseHunterInteractiveTool(ToolInstance):
         if map_model is None:
             self.status.setText("Refine assignments requires a selected map.")
             return 0
-        thr, thr_src = self._threshold_value_with_source()
         thorough = self._quality_is_thorough()
         timer_was = self._model_refresh_timer.isActive() if hasattr(self, "_model_refresh_timer") else False
         if timer_was:
@@ -4154,7 +4391,8 @@ class BaseHunterInteractiveTool(ToolInstance):
         total = len(pairs)
         try:
             for i, p in enumerate(pairs, start=1):
-                self.compute_msg.setText(f"NSP refine {p.pair_id} ({i}/{total}) ...")
+                thr, thr_src = self._pair_threshold(p)
+                self.compute_msg.setText(f"NSP refine {p.pair_id} ({i}/{total}) thr={thr:.6g} ...")
                 self.progress.setValue(int((i - 1) * 100 / max(total, 1)))
                 phase1_snap = copy.deepcopy(p.result or {})
                 m = self._build_pairs([p], title=f"BaseHunter NSP refine {p.pair_id}")
@@ -4168,15 +4406,17 @@ class BaseHunterInteractiveTool(ToolInstance):
                     refined = self._finalize_nsp_refine_decision(refined, phase1_snap)
                     p.result = refined
                     tier = str(refined.get("refine_tier", "agreed"))
-                    p.status = "computed" if tier == "agreed" else f"computed/{tier}"
+                    p.status = "computed"
                     self._apply_marker_colors(p)
                     after = str(refined.get("call", before))
                     changed += 1 if after != before else 0
+                    marker, _ = self._refine_tier_display(tier)
                     self.session.logger.info(
-                        f"[BaseHunter] NSP refine {p.pair_id}: call {before} → {after}; "
+                        f"[BaseHunter] NSP refine {p.pair_id}: thr={thr:.6g} ({thr_src}); "
+                        f"call {before} → {after}; "
                         f"dA/dB={float(refined.get('refine_score_h0', 0.0)):.3f}/{float(refined.get('refine_score_h1', 0.0)):.3f} "
                         f"strength={float(refined.get('refine_strength', 0.0)):.3f} "
-                        f"tier={tier} conf_p2={float(refined.get('refine_confidence_phase2', 0.0)):.2f} "
+                        f"refine={marker} ({tier}) conf_p2={float(refined.get('refine_confidence_phase2', 0.0)):.2f} "
                         f"applied={bool(refined.get('refine_applied_phase2', False))}."
                     )
                 finally:
@@ -4191,7 +4431,7 @@ class BaseHunterInteractiveTool(ToolInstance):
                 self._model_refresh_timer.start()
             self._refresh_models(force=True)
         self.progress.setValue(100)
-        self.status.setText(f"NSP refine used threshold {thr:.6g} ({thr_src}); updated {changed}/{total} call(s).")
+        self.status.setText(f"NSP refine updated {changed}/{total} call(s) (per-pair Thr).")
         self.compute_msg.setText(f"NSP refinement complete for {total} pair(s).")
         self._sync_table()
         return changed
@@ -4216,6 +4456,17 @@ class BaseHunterInteractiveTool(ToolInstance):
     def _update_results(self):
         """Fill the results panel with one block per pair (computed pairs), plus selected-pair emphasis."""
         lines: List[str] = []
+        rows_a = self._predict_ry_rows("A")
+        rows_b = self._predict_ry_rows("B")
+        if rows_a:
+            prof_a = "".join(r["symbol"] for r in rows_a)
+            prof_b = "".join(r["symbol"] for r in rows_b)
+            order = ",".join(r["pair_id"] for r in rows_a)
+            detail = " ".join(f"{r['pair_id']}:{r['symbol']}/{rb['symbol']}" for r, rb in zip(rows_a, rows_b))
+            lines.append(f"R/Y duplex A={prof_a}  B={prof_b}")
+            lines.append(f"  order (same as Align import): {order}")
+            lines.append(f"  sites A/B: {detail}")
+            lines.append("")
         sel = self._selected_pair_id
         for p in self._pairs:
             if p.result is None:
@@ -4232,13 +4483,18 @@ class BaseHunterInteractiveTool(ToolInstance):
                 continue
             class_a = "Pur" if str(d["class_a"]) == "purine" else "Pyr"
             class_b = "Pur" if str(d["class_b"]) == "purine" else "Pyr"
+            sym_a = self._ry_symbol_for_pair(p, "A")
+            sym_b = self._ry_symbol_for_pair(p, "B")
             mark = "  ← selected" if p.pair_id == sel else ""
+            thr_eff, thr_src = self._pair_threshold(p)
             lines.append(
-                f"{p.pair_id}{mark}: disp A={class_a} B={class_b} | raw A={ra} B={rb} | "
+                f"{p.pair_id}{mark}: disp A={class_a}/{sym_a} B={class_b}/{sym_b} | "
+                f"raw A={ra} B={rb} (display drives Assign/Align; raw is unsmoothed) | "
                 f"P(A pur/pyr)={float(d['pA_pur']):.2f}/{float(d['pA_pyr']):.2f} "
                 f"P(B pur/pyr)={float(d['pB_pur']):.2f}/{float(d['pB_pyr']):.2f} | "
                 f"call={r.get('call')} build→A={la} B={lb} | WC={float(r['joint_wc']):.2f} "
-                f"plan={float(r['planarity_rms']):.2f} clash={float(r['clash_metric']):.2f}"
+                f"plan={float(r['planarity_rms']):.2f} clash={float(r['clash_metric']):.2f} | "
+                f"thr={thr_eff:.6g} ({thr_src})"
             )
             if bool(r.get("refine_enabled", False)):
                 raa = r.get("refine_atom_discriminant_AB", (0.0, 0.0))
@@ -4246,13 +4502,14 @@ class BaseHunterInteractiveTool(ToolInstance):
                     aada, aadb = float(raa[0]), float(raa[1])
                 except (TypeError, ValueError, IndexError):
                     aada, aadb = 0.0, 0.0
+                marker, tip = self._refine_tier_display(str(r.get("refine_tier", "")))
                 lines.append(
-                    f"    refine: pur@A phase1={bool(r.get('refine_pur_at_marker_a_phase1'))} "
+                    f"    refine: {marker} ({tip}) | pur@A phase1={bool(r.get('refine_pur_at_marker_a_phase1'))} "
                     f"phase2={bool(r.get('refine_pur_at_marker_a_phase2'))} | "
                     f"call ph1={r.get('call_phase1', '?')} ph2={r.get('call_refined', '?')} active={r.get('call', '?')} | "
                     f"dA/dB={float(r.get('refine_score_h0', 0.0)):.2f}/{float(r.get('refine_score_h1', 0.0)):.2f} "
                     f"atomΔ={aada:.2f}/{aadb:.2f} str={float(r.get('refine_strength', 0.0)):.2f} "
-                    f"conf_p2={float(r.get('refine_confidence_phase2', 0.0)):.2f} tier={r.get('refine_tier', '?')} "
+                    f"conf_p2={float(r.get('refine_confidence_phase2', 0.0)):.2f} "
                     f"applied={bool(r.get('refine_applied_phase2', False))} | {r.get('refine_reason', '?')}"
                 )
         if not lines:
@@ -4296,6 +4553,9 @@ class BaseHunterInteractiveTool(ToolInstance):
         if p is None:
             self.status.setText("No pair selected.")
             return
+        if bool(getattr(p, "ignored", False)):
+            self.status.setText(f"{p.pair_id} is Ignored (N); clear Ignore before Swap assignment.")
+            return
         if p.result is None:
             self.status.setText("Compute the pair first, then swap assignment.")
             return
@@ -4304,10 +4564,50 @@ class BaseHunterInteractiveTool(ToolInstance):
         self._sync_table()
         self.status.setText(f"{p.pair_id}: swapped assignment R↔Y on this pair (markers unchanged).")
 
+    def _build_mode_is_align(self) -> bool:
+        return bool(getattr(self, "build_mode_align", None) and self.build_mode_align.isChecked())
+
+    def _prepare_align_user_letters(self, pairs: List[Pair]) -> Optional[str]:
+        """Stamp ``user_letters`` from the selected Align hit onto duplex-ordered pairs. Returns error or None."""
+        if self._align_selected_hit is None:
+            return "Select an Align hit first (Align tab → Run match → pick a row)."
+        # Always map onto the full duplex (all marked pairs), then callers filter to ``pairs``.
+        full = self._order_pairs_along_duplex(
+            [p for p in self._pairs if p.marker_a is not None and p.marker_b is not None]
+        )
+        hit = self._align_selected_hit
+        try:
+            from cryomodel.nucleotide.ry_match import letters_from_hit
+        except ImportError:
+            return "cryomodel.nucleotide.ry_match is not importable in this ChimeraX session."
+        a_str, b_str = letters_from_hit(hit, site_exclude=sorted(self._align_site_exclude))
+        if len(a_str) != len(full):
+            return (
+                f"Align window length {len(a_str)} does not match marked pair count {len(full)}. "
+                "Import Predict profile after markers are final, then rematch."
+            )
+        by_id = {p.pair_id: (la, lb) for p, la, lb in zip(full, a_str, b_str)}
+        for p in pairs:
+            la, lb = by_id.get(p.pair_id, ("N", "N"))
+            if bool(getattr(p, "ignored", False)) or la == "N" or lb == "N":
+                p.user_letters = ("N", "N")
+            else:
+                p.user_letters = (la, lb)
+        return None
+
+    def _clear_user_letters(self, pairs: Optional[List[Pair]] = None) -> None:
+        for p in pairs if pairs is not None else self._pairs:
+            p.user_letters = None
+
     def _build_selected(self):
         p = self._find_pair(self._selected_pair_id)
         if p is None:
             self.status.setText("No pair selected.")
+            return
+        if bool(getattr(p, "ignored", False)) and not self._build_mode_is_align():
+            self.status.setText(f"{p.pair_id} is Ignored (N); clear Ignore or use Align build mode.")
+            if hasattr(self, "build_msg"):
+                self.build_msg.setText(self.status.text())
             return
         call = self._assignment_for(p)
         if not call:
@@ -4315,6 +4615,17 @@ class BaseHunterInteractiveTool(ToolInstance):
         if p.marker_a is None or p.marker_b is None:
             self.status.setText("Selected pair has missing marker(s).")
             return
+        if self._build_mode_is_align():
+            err = self._prepare_align_user_letters([p])
+            if err:
+                self.status.setText(err)
+                if hasattr(self, "build_msg"):
+                    self.build_msg.setText(err)
+                return
+            if p.user_letters == ("N", "N"):
+                self.status.setText(f"{p.pair_id}: excluded/N in Align — nothing to build for this pair.")
+                self._clear_user_letters([p])
+                return
         timer_was_active = self._model_refresh_timer.isActive() if hasattr(self, "_model_refresh_timer") else False
         self._in_build = True
         if timer_was_active:
@@ -4322,22 +4633,45 @@ class BaseHunterInteractiveTool(ToolInstance):
         try:
             self._build_pairs([p], title=f"BaseHunter {p.pair_id}")
         finally:
+            self._clear_user_letters([p])
             self._in_build = False
             if timer_was_active:
                 self._model_refresh_timer.start()
         self._refresh_models(force=True)
         la, lb = self._letters_at_markers(p, call)
-        self.status.setText(f"Build complete for {p.pair_id}: markers A/B ← {la}, {lb} (assignment {call})")
+        msg = f"Build complete for {p.pair_id}: markers A/B ← {la}, {lb} (assignment {call})"
+        self.status.setText(msg)
+        if hasattr(self, "build_msg"):
+            self.build_msg.setText(msg)
 
     def _build_all(self):
         computed = [p for p in self._pairs if p.result is not None]
         if not computed:
             self.status.setText("No computed pairs available.")
             return
-        buildable = [p for p in computed if p.marker_a is not None and p.marker_b is not None and self._assignment_for(p)]
+        buildable = [
+            p
+            for p in computed
+            if p.marker_a is not None
+            and p.marker_b is not None
+            and self._assignment_for(p)
+            and (self._build_mode_is_align() or not bool(getattr(p, "ignored", False)))
+        ]
         if not buildable:
             self.status.setText("No buildable computed pairs.")
             return
+        if self._build_mode_is_align():
+            err = self._prepare_align_user_letters(buildable)
+            if err:
+                self.status.setText(err)
+                if hasattr(self, "build_msg"):
+                    self.build_msg.setText(err)
+                return
+            buildable = [p for p in buildable if getattr(p, "user_letters", None) not in (None, ("N", "N"))]
+            if not buildable:
+                self.status.setText("Align hit has no keepable sites for Build.")
+                self._clear_user_letters()
+                return
         # Same duplex order and marker strand labels as a multi-pair ``_build_pairs`` run; required so merge
         # C1′ stride and per-marker probabilities stay aligned with helix neighbors (table order can differ).
         ordered = self._order_pairs_along_duplex(buildable)
@@ -4354,6 +4688,7 @@ class BaseHunterInteractiveTool(ToolInstance):
                 if m is not None:
                     built.append((p, m))
         finally:
+            self._clear_user_letters()
             self._in_build = False
             if timer_was_active:
                 self._model_refresh_timer.start()
@@ -4365,7 +4700,10 @@ class BaseHunterInteractiveTool(ToolInstance):
             self.status.setText("Build all failed while merging pair models.")
             return
         self._refresh_models(force=True)
-        self.status.setText(f"Build complete for {len(built)} pair(s), merged in duplex order (chains A/B).")
+        msg = f"Build complete for {len(built)} pair(s), merged in duplex order (chains A/B)."
+        self.status.setText(msg)
+        if hasattr(self, "build_msg"):
+            self.build_msg.setText(msg)
 
     @staticmethod
     def _chimerax_atom_element_letter(atom) -> str:
@@ -4952,7 +5290,6 @@ class BaseHunterInteractiveTool(ToolInstance):
             return None
 
         map_model = self._current_map_model()
-        thr = self._threshold_value()
 
         ordered_pairs = self._order_pairs_along_duplex(pairs)
         n_strand_swaps = self._canonicalize_marker_strands_sequential(ordered_pairs)
@@ -4975,16 +5312,24 @@ class BaseHunterInteractiveTool(ToolInstance):
             call = self._assignment_for(p)
             if not call or p.marker_a is None or p.marker_b is None:
                 continue
+            if bool(getattr(p, "ignored", False)):
+                self.session.logger.info(f"[BaseHunter] Skip ignored pair {p.pair_id} (N/N).")
+                continue
             try:
+                thr, thr_src = self._pair_threshold(p)
                 self._log_intra_pair_marker_geometry(p)
                 la, lb = self._letters_at_markers(p, call)
+                if la == "N" or lb == "N":
+                    self.session.logger.info(f"[BaseHunter] Skip pair {p.pair_id} (letters N).")
+                    continue
                 d_show = self._display_decision(p)
                 raw = self._raw_density_classes(p)
                 ra, rb = (raw or ("?", "?"))
                 da = str(d_show["class_a"]) if d_show else "?"
                 db = str(d_show["class_b"]) if d_show else "?"
                 self.session.logger.info(
-                    f"[BaseHunter] Build pair {p.pair_id} resIdx={idx}: assignment_call={call} → "
+                    f"[BaseHunter] Build pair {p.pair_id} resIdx={idx}: thr={thr:.6g} ({thr_src}) | "
+                    f"assignment_call={call} → "
                     f"letters markerA/markerB={la},{lb} | raw_density A={ra} B={rb} | display_class A={da} B={db} | "
                     f"markers {self._marker_atom_label(p.marker_atom_a)} | {self._marker_atom_label(p.marker_atom_b)}"
                 )
@@ -5529,13 +5874,22 @@ class BaseHunterInteractiveTool(ToolInstance):
                 vol_thr = self._volume_display_threshold(vm)
         except Exception:
             pass
+        rows_a = self._predict_ry_rows("A")
+        rows_b = self._predict_ry_rows("B")
         pairs_out: List[Dict[str, Any]] = []
         for p in self._pairs:
+            thr_p, thr_p_src = self._pair_threshold(p)
             pairs_out.append(
                 {
                     "pair_id": p.pair_id,
                     "status": p.status,
                     "build_flip": bool(getattr(p, "build_flip", False)),
+                    "ignored": bool(getattr(p, "ignored", False)),
+                    "threshold_override": getattr(p, "threshold", None),
+                    "threshold_effective": float(thr_p),
+                    "threshold_source": thr_p_src,
+                    "display_ry_A": self._ry_symbol_for_pair(p, "A"),
+                    "display_ry_B": self._ry_symbol_for_pair(p, "B"),
                     "marker_a_xyz": p.marker_a,
                     "marker_b_xyz": p.marker_b,
                     "marker_atom_a": self._marker_atom_label(p.marker_atom_a),
@@ -5551,6 +5905,9 @@ class BaseHunterInteractiveTool(ToolInstance):
             "threshold": {"value": float(thr), "source": thr_src, "volume_viewer_level": vol_thr},
             "inherit_volume_threshold": bool(self.inherit_threshold.isChecked()),
             "manual_threshold_text": self.threshold_edit.text().strip(),
+            "display_ry_profile_A": "".join(r["symbol"] for r in rows_a),
+            "display_ry_profile_B": "".join(r["symbol"] for r in rows_b),
+            "display_ry_order": [r["pair_id"] for r in rows_a],
             "map": self._export_slot_model_record(kind="map"),
             "working_model": self._export_slot_model_record(kind="structure"),
             "template_dir": self.template_dir.text().strip(),
@@ -5581,11 +5938,16 @@ class BaseHunterInteractiveTool(ToolInstance):
                     "status": p.status,
                     "result": p.result,
                     "build_flip": bool(getattr(p, "build_flip", False)),
+                    "ignored": bool(getattr(p, "ignored", False)),
+                    "threshold": getattr(p, "threshold", None),
                 }
                 for p in self._pairs
             ],
             "selected_pair_id": self._selected_pair_id,
             "counter": self._counter,
+            "align_query_ry": self._align_query_ry,
+            "align_ref_dna": self._align_ref_dna,
+            "align_site_exclude": sorted(self._align_site_exclude),
         }
         Path(path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
         self.status.setText(f"Session saved: {path}")
@@ -5602,6 +5964,12 @@ class BaseHunterInteractiveTool(ToolInstance):
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
         self._pairs = []
         for x in payload.get("pairs", []):
+            thr_ov = x.get("threshold", None)
+            if thr_ov is not None:
+                try:
+                    thr_ov = float(thr_ov)
+                except (TypeError, ValueError):
+                    thr_ov = None
             self._pairs.append(
                 Pair(
                     pair_id=str(x.get("pair_id")),
@@ -5610,10 +5978,263 @@ class BaseHunterInteractiveTool(ToolInstance):
                     status=str(x.get("status", "new")),
                     result=x.get("result"),
                     build_flip=bool(x.get("build_flip", False)),
+                    ignored=bool(x.get("ignored", False)),
+                    threshold=thr_ov,
                 )
             )
         self._selected_pair_id = payload.get("selected_pair_id")
         self._counter = int(payload.get("counter", len(self._pairs)))
+        self._align_query_ry = str(payload.get("align_query_ry") or "")
+        self._align_ref_dna = str(payload.get("align_ref_dna") or "")
+        self._align_site_exclude = set(int(x) for x in (payload.get("align_site_exclude") or []))
+        if hasattr(self, "align_ry_edit"):
+            self.align_ry_edit.setPlainText(self._align_query_ry)
+        if hasattr(self, "align_dna_edit"):
+            self.align_dna_edit.setPlainText(self._align_ref_dna)
         self._sync_table()
         self.status.setText(f"Session loaded: {path}")
+
+    def _toggle_ignore_selected(self):
+        row = self.pair_table.currentRow()
+        if 0 <= row < self.pair_table.rowCount() and self.pair_table.item(row, 0) is not None:
+            self._selected_pair_id = self.pair_table.item(row, 0).text()
+        p = self._find_pair(self._selected_pair_id)
+        if p is None:
+            self.status.setText("No pair selected.")
+            return
+        p.ignored = not bool(getattr(p, "ignored", False))
+        self._apply_marker_colors(p)
+        self._sync_table()
+        self.status.setText(
+            f"{p.pair_id}: {'Ignored → A:N B:N' if p.ignored else 'Ignore cleared (use Compute/Swap for assignment)'}."
+        )
+
+    def _ry_symbol_for_pair(self, p: Pair, strand: str = "A") -> str:
+        if bool(getattr(p, "ignored", False)):
+            return "N"
+        d = self._display_decision(p)
+        if d is None:
+            return "N"
+        key = "class_a" if strand.upper() == "A" else "class_b"
+        cls = str(d.get(key, "")).lower()
+        if cls == "purine":
+            return "R"
+        if cls == "pyrimidine":
+            return "Y"
+        return "N"
+
+    def _predict_ry_ordered_pairs(self) -> List[Pair]:
+        """Pairs with both markers, duplex-ordered (same order as Align import / results R/Y line)."""
+        return self._order_pairs_along_duplex(
+            [p for p in self._pairs if p.marker_a is not None and p.marker_b is not None]
+        )
+
+    def _predict_ry_rows(self, strand: str = "A") -> List[Dict[str, str]]:
+        """Duplex-ordered display R/Y rows: ``{pair_id, symbol}`` (Ignore → N)."""
+        return [
+            {"pair_id": p.pair_id, "symbol": self._ry_symbol_for_pair(p, strand=strand)}
+            for p in self._predict_ry_ordered_pairs()
+        ]
+
+    def _predict_ry_profile(self, strand: str = "A") -> str:
+        return "".join(row["symbol"] for row in self._predict_ry_rows(strand=strand))
+
+    def _align_import_from_predict(self):
+        strand = self.align_strand.currentText().strip() if hasattr(self, "align_strand") else "A"
+        strand = strand or "A"
+        rows = self._predict_ry_rows(strand=strand)
+        profile = "".join(r["symbol"] for r in rows)
+        if not profile:
+            self.status.setText("No marked pairs to import.")
+            return
+        self.align_ry_edit.setPlainText(profile)
+        self._align_query_ry = profile
+        n_n = profile.count("N")
+        order = ",".join(r["pair_id"] for r in rows)
+        self.status.setText(
+            f"Imported Predict R/Y strand {strand}: {profile} ({len(profile)} sites, {n_n} N); "
+            f"duplex order: {order}"
+        )
+        self.align_summary.setText(
+            f"Profile ready ({len(profile)}). Duplex order: {order}. Paste DNA and Run match."
+        )
+
+    def _align_load_dna_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self.tool_window.ui_area,
+            "Load DNA sequence",
+            str(Path.home()),
+            "Sequence / text (*.fa *.fasta *.txt *);;All files (*)",
+        )
+        if not path:
+            return
+        raw = Path(path).read_text(encoding="utf-8")
+        lines = []
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s or s.startswith(">"):
+                continue
+            lines.append(s)
+        text = "".join(lines) if lines else raw
+        self.align_dna_edit.setPlainText(text)
+        self.status.setText(f"Loaded DNA from {path}")
+
+    def _align_run_match(self):
+        try:
+            from cryomodel.nucleotide.ry_match import (
+                ORIENTATION_LABELS,
+                enumerate_hits,
+                hit_binomial_stats,
+                normalize_dna,
+                normalize_ry,
+                prepare_reference_dna,
+                ranked_hits,
+            )
+        except ImportError as e:
+            msg = f"Cannot import ry_match: {e}"
+            self.status.setText(msg)
+            self.align_summary.setText(msg)
+            self.session.logger.error(f"[BaseHunter] {msg}")
+            return
+        try:
+            query = normalize_ry(self.align_ry_edit.toPlainText())
+        except ValueError as e:
+            self.status.setText(f"Invalid R/Y profile: {e}")
+            self.align_summary.setText(f"Invalid R/Y profile: {e}")
+            return
+        if not query:
+            self.status.setText("R/Y profile is empty.")
+            self.align_summary.setText("R/Y profile is empty.")
+            return
+        dna_raw = self.align_dna_edit.toPlainText()
+        ref, has_amb = prepare_reference_dna(dna_raw)
+        if has_amb:
+            # Keep letters; scoring skips non-ACGT windows inside enumerate via dna_to_ry_if_valid.
+            pass
+        try:
+            # Prefer strict ACGT when possible; otherwise use prepared (may include X/N).
+            try:
+                ref = normalize_dna(dna_raw)
+            except ValueError:
+                ref, _ = prepare_reference_dna(dna_raw)
+        except Exception as e:
+            self.status.setText(f"Invalid DNA: {e}")
+            return
+        if len(ref) < len(query):
+            self.status.setText(f"DNA length {len(ref)} < query length {len(query)}.")
+            return
+        hits = ranked_hits(enumerate_hits(ref, query), query_ry=query)
+        self._align_hits = list(hits)
+        self._align_query_ry = query
+        self._align_ref_dna = ref
+        self._align_selected_hit = None
+        self._align_site_exclude = set()
+        self.align_hits_list.clear()
+        self.align_sites_table.setRowCount(0)
+        if not hits:
+            self.align_summary.setText("No scorable windows.")
+            self.status.setText("No alignments found.")
+            return
+        best_rate = hits[0].score
+        best_stats = hit_binomial_stats(query, hits[0])
+        for h in hits[:80]:
+            stats = hit_binomial_stats(query, h)
+            n = int(stats["n_trials"])
+            k = int(stats["k_successes"])
+            label = (
+                f"-log10(p)={stats['neglog10_p']:.2f}  rate={h.score:.3f}  "
+                f"start={h.start_0 + 1}  {h.orientation}  "
+                f"({ORIENTATION_LABELS.get(h.orientation, h.orientation)})  "
+                f"matches={h.match_count}/{len(query)}  k/n={k}/{n}"
+            )
+            item = QListWidgetItem(label)
+            tip = (
+                f"Per-window coin-flip null (p=1/2); not genome-wide corrected. "
+                f"p={stats['p_value']:.3g}  -log10(p)={stats['neglog10_p']:.3f}  "
+                f"k={k} of n={n} informative sites (query N excluded)."
+            )
+            item.setToolTip(tip)
+            item.setData(Qt.UserRole, h)
+            self.align_hits_list.addItem(item)
+        amb = " (DNA has ambiguous bases)" if has_amb else ""
+        self.align_summary.setText(
+            f"{len(hits)} hit(s); best -log10(p)={best_stats['neglog10_p']:.2f} "
+            f"(p={best_stats['p_value']:.3g}); match_rate={best_rate:.4f}{amb}"
+        )
+        self.align_hits_list.setCurrentRow(0)
+        self.status.setText(
+            f"Align: {len(hits)} ranked hits "
+            f"(best -log10(p)={best_stats['neglog10_p']:.2f}, rate={best_rate:.4f})."
+        )
+
+    def _align_hit_selected(self, row: int):
+        if row < 0 or row >= self.align_hits_list.count():
+            self._align_selected_hit = None
+            self.align_sites_table.setRowCount(0)
+            return
+        item = self.align_hits_list.item(row)
+        hit = item.data(Qt.UserRole) if item is not None else None
+        self._align_selected_hit = hit
+        # Fresh selection: start with mismatches excluded.
+        self._align_site_exclude = set()
+        self._align_refresh_sites_table(init_mismatch_exclude=True)
+
+    def _align_refresh_sites_table(self, init_mismatch_exclude: bool = False):
+        try:
+            from cryomodel.nucleotide.ry_match import site_comparison
+        except ImportError as e:
+            msg = f"Cannot import ry_match for site table: {e}"
+            self.status.setText(msg)
+            self.session.logger.error(f"[BaseHunter] {msg}")
+            return
+        hit = self._align_selected_hit
+        query = self._align_query_ry
+        self.align_sites_table.blockSignals(True)
+        self.align_sites_table.setRowCount(0)
+        if hit is None or not query:
+            self.align_sites_table.blockSignals(False)
+            return
+        try:
+            rows = site_comparison(query, hit)
+        except Exception as e:
+            self.align_sites_table.blockSignals(False)
+            msg = f"Site comparison failed: {e}"
+            self.status.setText(msg)
+            self.session.logger.error(f"[BaseHunter] {msg}")
+            return
+        if init_mismatch_exclude:
+            self._align_site_exclude = {int(r["index"]) for r in rows if not r["match"]}
+        self.align_sites_table.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            self.align_sites_table.setItem(i, 0, QTableWidgetItem(str(r["index"] + 1)))
+            self.align_sites_table.setItem(i, 1, QTableWidgetItem(str(r["query"])))
+            self.align_sites_table.setItem(i, 2, QTableWidgetItem(str(r["dna_ry"])))
+            self.align_sites_table.setItem(i, 3, QTableWidgetItem(str(r["dna_base"])))
+            chk = QTableWidgetItem("keep")
+            chk.setFlags(chk.flags() | Qt.ItemIsUserCheckable)
+            keep = int(r["index"]) not in self._align_site_exclude
+            chk.setCheckState(Qt.Checked if keep else Qt.Unchecked)
+            self.align_sites_table.setItem(i, 4, chk)
+        self.align_sites_table.blockSignals(False)
+        try:
+            self.align_sites_table.itemChanged.disconnect(self._align_site_keep_changed)
+        except Exception:
+            pass
+        self.align_sites_table.itemChanged.connect(self._align_site_keep_changed)
+
+    def _align_site_keep_changed(self, item: QTableWidgetItem):
+        if item is None or item.column() != 4:
+            return
+        row = item.row()
+        idx_item = self.align_sites_table.item(row, 0)
+        if idx_item is None:
+            return
+        try:
+            idx = int(idx_item.text()) - 1
+        except ValueError:
+            return
+        if item.checkState() == Qt.Unchecked:
+            self._align_site_exclude.add(idx)
+        else:
+            self._align_site_exclude.discard(idx)
 
