@@ -52,7 +52,7 @@ def _pct_bad(series: pd.Series, *, higher_is_better: bool) -> np.ndarray:
         bad = 1.0 - r
     else:
         bad = r
-    out = bad.to_numpy(dtype=np.float64)
+    out = np.array(bad.to_numpy(dtype=np.float64), copy=True)
     out[~ok.to_numpy()] = 0.5
     return np.clip(np.nan_to_num(out, nan=0.5), 0.0, 1.0)
 

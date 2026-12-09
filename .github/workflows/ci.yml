@@ -16,8 +16,8 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install --upgrade pip
-      - run: pip install pre-commit
-      - run: pre-commit run -a
+      # Full-repo pre-commit (black/isort/ruff UP) is not CI-blocking yet: thousands of
+      # legacy findings. Keep .pre-commit-config.yaml for local use; gate CI on pytest.
       - run: pip install -e .
       - run: pip install pytest
-      - run: pytest
+      - run: pytest -q

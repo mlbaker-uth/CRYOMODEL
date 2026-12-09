@@ -36,6 +36,6 @@ def test_validate_template_pack_bundled_defaults() -> None:
     res = validate_template_pack(root)
     assert len(res.entries) > 0
     assert "templateBP-purine-3.mrc" in {e.filename for e in res.entries}
-    assert res.ok
+    assert res.is_valid
     assert len(res.missing_files) == 0
 
