@@ -213,6 +213,7 @@ class BaseHunterInteractiveTool(ToolInstance):
         self._align_site_exclude: set = set()
         self._align_query_ry: str = ""
         self._align_ref_dna: str = ""
+        self._align_query_strand: str = "A"
         self._build_ui()
         self._refresh_models()
         self._model_refresh_timer = QTimer(self.tool_window.ui_area)
@@ -4615,6 +4616,10 @@ class BaseHunterInteractiveTool(ToolInstance):
     def _build_mode_is_align(self) -> bool:
         return bool(getattr(self, "build_mode_align", None) and self.build_mode_align.isChecked())
 
+    def _build_uses_align_letters(self) -> bool:
+        """Build all / selected: use the selected Align hit sequence whenever one exists."""
+        return self._align_selected_hit is not None or self._build_mode_is_align()
+
     def _prepare_align_user_letters(self, pairs: List[Pair]) -> Optional[str]:
         """Stamp ``user_letters`` from the selected Align hit onto duplex-ordered pairs. Returns error or None."""
         if self._align_selected_hit is None:
@@ -4626,13 +4631,16 @@ class BaseHunterInteractiveTool(ToolInstance):
         hit = self._align_selected_hit
         _ensure_cryomodel_importable()
         try:
-            from cryomodel.nucleotide.ry_match import letters_from_hit
+            from cryomodel.nucleotide.ry_match import marker_letters_from_hit
         except ImportError:
             return (
                 "cryomodel.nucleotide.ry_match is not importable in this ChimeraX session. "
                 "Re-run scripts/sync_cryomodel_into_bundle.sh then devel install the cryomodel bundle."
             )
-        a_str, b_str = letters_from_hit(hit, site_exclude=sorted(self._align_site_exclude))
+        strand = str(getattr(self, "_align_query_strand", "A") or "A")
+        a_str, b_str = marker_letters_from_hit(
+            hit, query_strand=strand, site_exclude=sorted(self._align_site_exclude)
+        )
         if len(a_str) != len(full):
             return (
                 f"Align window length {len(a_str)} does not match marked pair count {len(full)}. "
@@ -4656,7 +4664,8 @@ class BaseHunterInteractiveTool(ToolInstance):
         if p is None:
             self.status.setText("No pair selected.")
             return
-        if bool(getattr(p, "ignored", False)) and not self._build_mode_is_align():
+        use_align = self._build_uses_align_letters()
+        if bool(getattr(p, "ignored", False)) and not use_align:
             self.status.setText(f"{p.pair_id} is Ignored (N); clear Ignore or use Align build mode.")
             if hasattr(self, "build_msg"):
                 self.build_msg.setText(self.status.text())
@@ -4667,7 +4676,7 @@ class BaseHunterInteractiveTool(ToolInstance):
         if p.marker_a is None or p.marker_b is None:
             self.status.setText("Selected pair has missing marker(s).")
             return
-        if self._build_mode_is_align():
+        if use_align:
             err = self._prepare_align_user_letters([p])
             if err:
                 self.status.setText(err)
@@ -4701,18 +4710,19 @@ class BaseHunterInteractiveTool(ToolInstance):
         if not computed:
             self.status.setText("No computed pairs available.")
             return
+        use_align = self._build_uses_align_letters()
         buildable = [
             p
             for p in computed
             if p.marker_a is not None
             and p.marker_b is not None
             and self._assignment_for(p)
-            and (self._build_mode_is_align() or not bool(getattr(p, "ignored", False)))
+            and (use_align or not bool(getattr(p, "ignored", False)))
         ]
         if not buildable:
             self.status.setText("No buildable computed pairs.")
             return
-        if self._build_mode_is_align():
+        if use_align:
             err = self._prepare_align_user_letters(buildable)
             if err:
                 self.status.setText(err)
@@ -4752,7 +4762,8 @@ class BaseHunterInteractiveTool(ToolInstance):
             self.status.setText("Build all failed while merging pair models.")
             return
         self._refresh_models(force=True)
-        msg = f"Build complete for {len(built)} pair(s), merged in duplex order (chains A/B)."
+        src = "Align sequence" if use_align else "Predict letters"
+        msg = f"Build complete for {len(built)} pair(s) from {src}, merged in duplex order (chains A/B)."
         self.status.setText(msg)
         if hasattr(self, "build_msg"):
             self.build_msg.setText(msg)
@@ -5321,24 +5332,23 @@ class BaseHunterInteractiveTool(ToolInstance):
         from chimerax.core.commands import run
 
         root = Path(self.template_dir.text().strip()).expanduser()
-        pur_path, pyr_path = self._class_template_paths(root)
-        if pur_path is None or pyr_path is None:
-            self.status.setText(
-                "Build requires templateBP-purine.pdb and templateBP-pyrimidine.pdb "
-                "(or referencePDB-purine.pdb / referencePDB-pyrimidine.pdb) in the template directory."
-            )
-            self.session.logger.warning("[BaseHunter] Missing purine/pyrimidine class template PDBs.")
-            return None
         if self._template_bp_path(root) is None:
             self.status.setText(
                 "Build requires templateBP.pdb in the template directory."
             )
             self.session.logger.warning("[BaseHunter] Missing templateBP.pdb for phased build.")
             return None
-        ref_pur_atoms = self._parse_pdb_all_atoms(pur_path)
-        ref_pyr_atoms = self._parse_pdb_all_atoms(pyr_path)
-        if len(ref_pur_atoms) < 8 or len(ref_pyr_atoms) < 8:
-            self.status.setText("Purine/pyrimidine class templates could not be read or are too small.")
+        missing_letters = []
+        for L in ("A", "G", "C", "T"):
+            lp = self._nucleotide_template_path(root, L)
+            if lp is None or not lp.is_file():
+                missing_letters.append(L)
+        if missing_letters:
+            self.status.setText(
+                "Build requires per-letter templates (templateBP-A2/G2/C2/T2.pdb or referencePDB-A/G/C/T.pdb). "
+                f"Missing: {', '.join(missing_letters)}."
+            )
+            self.session.logger.warning(f"[BaseHunter] Missing letter templates: {missing_letters}")
             return None
 
         map_model = self._current_map_model()
@@ -5364,7 +5374,7 @@ class BaseHunterInteractiveTool(ToolInstance):
             call = self._assignment_for(p)
             if not call or p.marker_a is None or p.marker_b is None:
                 continue
-            if bool(getattr(p, "ignored", False)):
+            if bool(getattr(p, "ignored", False)) and getattr(p, "user_letters", None) is None:
                 self.session.logger.info(f"[BaseHunter] Skip ignored pair {p.pair_id} (N/N).")
                 continue
             try:
@@ -5410,25 +5420,22 @@ class BaseHunterInteractiveTool(ToolInstance):
                             ("B", idx, "DC", sc_b, r_at, t_at),
                         ],
                     )
-                    class_a = str(d_show.get("class_a", "")).strip().lower() if d_show else ""
-                    marker_a_is_pur = (
-                        class_a == "purine" if class_a in {"purine", "pyrimidine"} else self._is_purine_letter(la)
-                    )
-                    pur_on_site_first = marker_a_is_pur == (not swap_markers)
-                    if pur_on_site_first:
-                        tgt_pur_sp = self._sp_dict_template_world(sc_a, r_at, t_at)
-                        tgt_pyr_sp = self._sp_dict_template_world(sc_b, r_at, t_at)
-                        Rpp, tpp = self._kabsch_align_full_to_sp_target(ref_pur_atoms, tgt_pur_sp)
-                        Ryy, tyy = self._kabsch_align_full_to_sp_target(ref_pyr_atoms, tgt_pyr_sp)
-                        full_a, RA0, tA0 = ref_pur_atoms, Rpp, tpp
-                        full_b, RB0, tB0 = ref_pyr_atoms, Ryy, tyy
-                    else:
-                        tgt_pur_sp = self._sp_dict_template_world(sc_b, r_at, t_at)
-                        tgt_pyr_sp = self._sp_dict_template_world(sc_a, r_at, t_at)
-                        Rpp, tpp = self._kabsch_align_full_to_sp_target(ref_pur_atoms, tgt_pur_sp)
-                        Ryy, tyy = self._kabsch_align_full_to_sp_target(ref_pyr_atoms, tgt_pyr_sp)
-                        full_a, RA0, tA0 = ref_pyr_atoms, Ryy, tyy
-                        full_b, RB0, tB0 = ref_pur_atoms, Rpp, tpp
+                    # Geometry follows the letters being built (Align sequence or Predict WC letters),
+                    # never Predict display class when those disagree.
+                    full_a = self._load_nucleotide_for_build(la)
+                    full_b = self._load_nucleotide_for_build(lb)
+                    if not full_a or not full_b:
+                        self.session.logger.warning(
+                            f"[BaseHunter] {p.pair_id}: missing letter template for {la}/{lb}."
+                        )
+                        continue
+                    site_a_sp = self._sp_dict_template_world(sc_a, r_at, t_at)
+                    site_b_sp = self._sp_dict_template_world(sc_b, r_at, t_at)
+                    # swap_only=False keeps template site A on marker A / chain A.
+                    tgt_a = site_b_sp if swap_markers else site_a_sp
+                    tgt_b = site_a_sp if swap_markers else site_b_sp
+                    RA0, tA0 = self._kabsch_align_full_to_sp_target(full_a, tgt_a)
+                    RB0, tB0 = self._kabsch_align_full_to_sp_target(full_b, tgt_b)
                     c_base_a = self._base_centroid_for_build(la, full_a)
                     c_base_b = self._base_centroid_for_build(lb, full_b)
                     self._write_pdb_debug(
@@ -5999,6 +6006,7 @@ class BaseHunterInteractiveTool(ToolInstance):
             "counter": self._counter,
             "align_query_ry": self._align_query_ry,
             "align_ref_dna": self._align_ref_dna,
+            "align_query_strand": getattr(self, "_align_query_strand", "A"),
             "align_site_exclude": sorted(self._align_site_exclude),
         }
         Path(path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -6038,11 +6046,17 @@ class BaseHunterInteractiveTool(ToolInstance):
         self._counter = int(payload.get("counter", len(self._pairs)))
         self._align_query_ry = str(payload.get("align_query_ry") or "")
         self._align_ref_dna = str(payload.get("align_ref_dna") or "")
+        st = str(payload.get("align_query_strand") or "A").strip().upper()[:1]
+        self._align_query_strand = st if st in {"A", "B"} else "A"
         self._align_site_exclude = set(int(x) for x in (payload.get("align_site_exclude") or []))
         if hasattr(self, "align_ry_edit"):
             self.align_ry_edit.setPlainText(self._align_query_ry)
         if hasattr(self, "align_dna_edit"):
             self.align_dna_edit.setPlainText(self._align_ref_dna)
+        if hasattr(self, "align_strand"):
+            idx = self.align_strand.findText(self._align_query_strand)
+            if idx >= 0:
+                self.align_strand.setCurrentIndex(idx)
         self._sync_table()
         self.status.setText(f"Session loaded: {path}")
 
@@ -6101,6 +6115,7 @@ class BaseHunterInteractiveTool(ToolInstance):
             return
         self.align_ry_edit.setPlainText(profile)
         self._align_query_ry = profile
+        self._align_query_strand = (strand or "A").upper()[:1] or "A"
         n_n = profile.count("N")
         order = ",".join(r["pair_id"] for r in rows)
         self.status.setText(
@@ -6190,6 +6205,10 @@ class BaseHunterInteractiveTool(ToolInstance):
         self._align_hits = list(hits)
         self._align_query_ry = query
         self._align_ref_dna = ref
+        if hasattr(self, "align_strand"):
+            st = self.align_strand.currentText().strip().upper()[:1]
+            if st in {"A", "B"}:
+                self._align_query_strand = st
         self._align_selected_hit = None
         self._align_site_exclude = set()
         self.align_hits_list.clear()

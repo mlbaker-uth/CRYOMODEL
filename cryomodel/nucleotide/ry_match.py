@@ -269,3 +269,21 @@ def letters_from_hit(
         a_letters.append(base)
         b_letters.append(comp[base])
     return "".join(a_letters), "".join(b_letters)
+
+
+def marker_letters_from_hit(
+    hit: Hit,
+    *,
+    query_strand: str = "A",
+    site_exclude: Optional[Sequence[int]] = None,
+) -> Tuple[str, str]:
+    """
+    Map a hit onto Marker A / Marker B letters.
+
+    ``letters_from_hit`` puts the query-strand DNA on the first string.
+    ``query_strand`` is the strand used for the Align R/Y profile (``A`` or ``B``).
+    """
+    query_letters, partner_letters = letters_from_hit(hit, site_exclude=site_exclude)
+    if str(query_strand or "A").strip().upper() == "B":
+        return partner_letters, query_letters
+    return query_letters, partner_letters

@@ -9,6 +9,7 @@ from cryomodel.nucleotide.ry_match import (
     enumerate_hits,
     hit_binomial_stats,
     letters_from_hit,
+    marker_letters_from_hit,
     normalize_ry,
     ranked_hits,
     ry_match_stats,
@@ -60,6 +61,17 @@ def test_letters_from_hit_with_exclude():
     assert len(a) == 4
     assert a[1] == "N" and b[1] == "N"
     assert a[0] in "ATGC"
+
+
+def test_marker_letters_from_hit_strand_b_swaps_chains():
+    query = "RYRY"
+    ref = "AAAAATGCAAAA"
+    hit = best_hits(enumerate_hits(ref, query))[0][0]
+    a, b = letters_from_hit(hit)
+    ma, mb = marker_letters_from_hit(hit, query_strand="A")
+    assert (ma, mb) == (a, b)
+    mb_a, mb_b = marker_letters_from_hit(hit, query_strand="B")
+    assert mb_a == b and mb_b == a
 
 
 def test_binomial_perfect_match_length_4():
